@@ -102,7 +102,7 @@ class LLMClient:
         return resp.choices[0].message.content or ""
 
     async def _complete_ollama(self, system: str, user: str, max_tokens: int, temperature: float) -> str:
-        async with httpx.AsyncClient(base_url=settings.ollama_base_url, timeout=120) as client:
+        async with httpx.AsyncClient(base_url=settings.ollama_base_url, timeout=900) as client:
             resp = await client.post(
                 "/api/chat",
                 json={
