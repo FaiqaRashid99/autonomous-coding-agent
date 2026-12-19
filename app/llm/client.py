@@ -47,23 +47,28 @@ class LLMClient:
         if self.provider == "openai":
             return await self._complete_openai(system, user, max_tokens, temperature, json_mode)
         if self.provider == "ollama":
-            return await self._complete_ollama(system, user, max_tokens, temperature)
+            return await self._complete_ollama(system, user, max_tokens, temperature, json_mode)
         raise LLMError(f"Unknown provider: {self.provider}")
 
     async def complete_json(self, system: str, user: str, max_tokens: int = 4000) -> dict:
-        """Convenience wrapper: complete + parse JSON, with one repair retry."""
-        text = await self.complete(system=system, user=user, max_tokens=max_tokens,
-                                    temperature=0.0, json_mode=True)
-        try:
-            return _extract_json(text)
-        except (json.JSONDecodeError, ValueError):
-            repair_user = (
-                f"The following response was supposed to be valid JSON but failed to parse. "
-                f"Return ONLY corrected, valid JSON with no commentary.\n\n{text}"
-            )
-            repaired = await self.complete(system="You fix malformed JSON.", user=repair_user,
-                                             max_tokens=max_tokens, temperature=0.0, json_mode=True)
-            return _extract_json(repaired)
+        """Convenience wrapper: complete + parse JSON.
+
+        On a parse failure we re-ask the ORIGINAL question with a stricter reminder
+        (up to 3 attempts). Asking a weak model to repair its own broken output
+        works poorly, so we regenerate instead."""
+        reminder = ("\n\nIMPORTANT: Your previous reply was not valid JSON. Reply with ONE JSON "
+                    "object only, matching the requested shape exactly. Escape newlines inside "
+                    "strings as \\n. No markdown fences, no commentary.")
+        last_err: Exception | None = None
+        for attempt in range(3):
+            text = await self.complete(system=system, user=user + (reminder if attempt else ""),
+                                       max_tokens=max_tokens, temperature=0.0 if attempt == 0 else 0.3,
+                                       json_mode=True)
+            try:
+                return _extract_json(text)
+            except (json.JSONDecodeError, ValueError) as exc:
+                last_err = exc
+        raise ValueError(f"Model did not return valid JSON after 3 attempts: {last_err}")
 
     # ---- provider backends ------------------------------------------------
 
@@ -101,17 +106,20 @@ class LLMClient:
         )
         return resp.choices[0].message.content or ""
 
-    async def _complete_ollama(self, system: str, user: str, max_tokens: int, temperature: float) -> str:
+    async def _complete_ollama(self, system: str, user: str, max_tokens: int, temperature: float,
+                                json_mode: bool = False) -> str:
+        payload: dict[str, Any] = {
+            "model": settings.ollama_model,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "stream": False,
+            # num_ctx: Ollama's default context is small and silently truncates long prompts.
+            "options": {"temperature": temperature, "num_predict": max_tokens, "num_ctx": 8192},
+        }
+        if json_mode:
+            # Constrains decoding to syntactically valid JSON (essential for small local models).
+            payload["format"] = "json"
         async with httpx.AsyncClient(base_url=settings.ollama_base_url, timeout=900) as client:
-            resp = await client.post(
-                "/api/chat",
-                json={
-                    "model": settings.ollama_model,
-                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                    "stream": False,
-                    "options": {"temperature": temperature, "num_predict": max_tokens},
-                },
-            )
+            resp = await client.post("/api/chat", json=payload)
             resp.raise_for_status()
             data = resp.json()
             return data.get("message", {}).get("content", "")
